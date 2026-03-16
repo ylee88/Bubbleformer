@@ -11,22 +11,25 @@ from torch.utils.data import DataLoader
 from lightning import seed_everything, Trainer
 from lightning.pytorch.loggers import CSVLogger
 from lightning.pytorch.callbacks import ModelSummary, Callback
-from lightning.pytorch.plugins.environments import SLURMEnvironment
+from lightning.fabric.plugins.environments.slurm import SLURMEnvironment
 
 from bubbleformer.data import BubbleForecast
 from bubbleformer.modules import ForecastModule, ConditionedForecastModule
 from bubbleformer.models.axial_vit import SpaceTimeBlock
 
+
 def checkpoint_policy(module, **kwargs):
     return isinstance(module, SpaceTimeBlock)
+
 
 def is_leader_process():
     """
     Check if the current process is the leader process.
     """
     if os.getenv("SLURM_PROCID") is None:
-        if os.getenv("LOCAL_RANK") is not None:
-            return int(os.getenv("LOCAL_RANK")) == 0
+        local_rank = os.getenv("LOCAL_RANK")
+        if local_rank is not None:
+            return int(local_rank) == 0
         else:
             return True
     else:
@@ -39,6 +42,7 @@ class PreemptionCheckpointCallback(Callback):
     Args:
         checkpoint_path: Path to save the checkpoint.
     """
+
     def __init__(self, checkpoint_path="preemption_checkpoint.ckpt"):
         super().__init__()
         self.checkpoint_path = checkpoint_path
@@ -66,7 +70,10 @@ class PreemptionCheckpointCallback(Callback):
         # Optionally, delay a bit to ensure the checkpoint save finishes.
         time.sleep(5)
 
-@hydra.main(version_base=None, config_path="../bubbleformer/config", config_name="default")
+
+@hydra.main(
+    version_base=None, config_path="../bubbleformer/config", config_name="default"
+)
 def main(cfg: DictConfig) -> None:
     seed_everything(cfg.seed)
     torch.set_float32_matmul_precision("high")
@@ -77,14 +84,17 @@ def main(cfg: DictConfig) -> None:
     params["checkpoint_path"] = cfg.checkpoint_path
     params["data_cfg"] = cfg.data_cfg
     params["model_cfg"] = cfg.model_cfg
-    params["optim_cfg"] =  cfg.optim_cfg
-    params["scheduler_cfg"] =  cfg.scheduler_cfg
+    params["optim_cfg"] = cfg.optim_cfg
+    params["scheduler_cfg"] = cfg.scheduler_cfg
 
     if params["checkpoint_path"] is None:
+        job_id = os.getenv("SLURM_JOB_ID") or time.strftime("local_%Y%m%d_%H%M%S")
         log_id = (
-            cfg.model_cfg.name.lower() + "_"
-            + cfg.data_cfg.dataset.lower() + "_"
-            + os.getenv("SLURM_JOB_ID")
+            cfg.model_cfg.name.lower()
+            + "_"
+            + cfg.data_cfg.dataset.lower()
+            + "_"
+            + job_id
         )
         params["log_dir"] = os.path.join(cfg.log_dir, log_id)
         os.makedirs(params["log_dir"], exist_ok=True)
@@ -93,31 +103,33 @@ def main(cfg: DictConfig) -> None:
         log_id = cfg.checkpoint_path.split("/")[-2]
         params["log_dir"] = "/".join(cfg.checkpoint_path.split("/")[:-1])
         preempt_ckpt_num = int(cfg.checkpoint_path.split("_")[-1][:-5]) + 1
-        preempt_ckpt_path = params["log_dir"] + "/hpc_ckpt_" + str(preempt_ckpt_num) + ".ckpt"
+        preempt_ckpt_path = (
+            params["log_dir"] + "/hpc_ckpt_" + str(preempt_ckpt_num) + ".ckpt"
+        )
 
     logger = CSVLogger(save_dir=params["log_dir"])
 
     train_dataset = BubbleForecast(
-                filenames=cfg.data_cfg.train_paths,
-                input_fields=cfg.data_cfg.input_fields,
-                output_fields=cfg.data_cfg.output_fields,
-                norm=cfg.data_cfg.normalize,
-                downsample_factor=cfg.data_cfg.downsample_factor,
-                time_window=cfg.data_cfg.time_window,
-                start_time=cfg.data_cfg.start_time,
-                return_fluid_params=cfg.data_cfg.return_fluid_params,
-            )
+        filenames=cfg.data_cfg.train_paths,
+        input_fields=cfg.data_cfg.input_fields,
+        output_fields=cfg.data_cfg.output_fields,
+        norm=cfg.data_cfg.normalize,
+        downsample_factor=cfg.data_cfg.downsample_factor,
+        time_window=cfg.data_cfg.time_window,
+        start_time=cfg.data_cfg.start_time,
+        return_fluid_params=cfg.data_cfg.return_fluid_params,
+    )
     normalization_constants = train_dataset.normalize()
     val_dataset = BubbleForecast(
-                filenames=cfg.data_cfg.val_paths,
-                input_fields=cfg.data_cfg.input_fields,
-                output_fields=cfg.data_cfg.output_fields,
-                norm=cfg.data_cfg.normalize,
-                downsample_factor=cfg.data_cfg.downsample_factor,
-                time_window=cfg.data_cfg.time_window,
-                start_time=cfg.data_cfg.start_time,
-                return_fluid_params=cfg.data_cfg.return_fluid_params,
-            )
+        filenames=cfg.data_cfg.val_paths,
+        input_fields=cfg.data_cfg.input_fields,
+        output_fields=cfg.data_cfg.output_fields,
+        norm=cfg.data_cfg.normalize,
+        downsample_factor=cfg.data_cfg.downsample_factor,
+        time_window=cfg.data_cfg.time_window,
+        start_time=cfg.data_cfg.start_time,
+        return_fluid_params=cfg.data_cfg.return_fluid_params,
+    )
     val_dataset.normalize(*normalization_constants)
     diff_term = normalization_constants[0]
     div_term = normalization_constants[1]
@@ -138,37 +150,46 @@ def main(cfg: DictConfig) -> None:
     )
     if cfg.data_cfg.return_fluid_params:
         train_module = ConditionedForecastModule(
-                model_cfg=cfg.model_cfg,
-                data_cfg=cfg.data_cfg,
-                optim_cfg=cfg.optim_cfg,
-                scheduler_cfg=cfg.scheduler_cfg,
-                log_wandb=cfg.use_wandb,
-                normalization_constants=(diff_term, div_term),
-            )
+            model_cfg=cfg.model_cfg,
+            data_cfg=cfg.data_cfg,
+            optim_cfg=cfg.optim_cfg,
+            scheduler_cfg=cfg.scheduler_cfg,
+            log_wandb=cfg.use_wandb,
+            normalization_constants=(diff_term, div_term),
+        )
     else:
         train_module = ForecastModule(
-                model_cfg=cfg.model_cfg,
-                data_cfg=cfg.data_cfg,
-                optim_cfg=cfg.optim_cfg,
-                scheduler_cfg=cfg.scheduler_cfg,
-                log_wandb=cfg.use_wandb,
-                normalization_constants=(diff_term, div_term),
-            )
+            model_cfg=cfg.model_cfg,
+            data_cfg=cfg.data_cfg,
+            optim_cfg=cfg.optim_cfg,
+            scheduler_cfg=cfg.scheduler_cfg,
+            log_wandb=cfg.use_wandb,
+            normalization_constants=(diff_term, div_term),
+        )
+
+    is_slurm = os.getenv("SLURM_JOB_ID") is not None
+    if cfg.nodes > 1 or cfg.devices > 1:
+        strategy = "ddp"
+    else:
+        strategy = "auto"
 
     trainer = Trainer(
-        accelerator="gpu",
+        accelerator="gpu" if torch.cuda.is_available() else "cpu",
         devices=cfg.devices,
         num_nodes=cfg.nodes,
-        strategy="ddp",
+        strategy=strategy,
         max_epochs=cfg.max_epochs,
         logger=logger,
         default_root_dir=params["log_dir"],
-        plugins=[SLURMEnvironment(requeue_signal=signal.SIGHUP)],
+        plugins=[SLURMEnvironment(requeue_signal=signal.SIGHUP)] if is_slurm else None,
         enable_model_summary=True,
         limit_train_batches=1000,
         limit_val_batches=25,
         num_sanity_val_steps=0,
-        callbacks=[ModelSummary(max_depth=-1), PreemptionCheckpointCallback(preempt_ckpt_path)]
+        callbacks=[
+            ModelSummary(max_depth=-1),
+            PreemptionCheckpointCallback(preempt_ckpt_path),
+        ],
     )
 
     if is_leader_process():
@@ -176,7 +197,7 @@ def main(cfg: DictConfig) -> None:
         pp.pprint(params)
 
     wandb_run = None
-    if cfg.use_wandb and is_leader_process(): # Load only one wandb run
+    if cfg.use_wandb and is_leader_process():  # Load only one wandb run
         try:
             wandb_key_path = "bubbleformer/config/wandb_api_key.txt"
             with open(wandb_key_path, "r", encoding="utf-8") as f:
@@ -192,20 +213,22 @@ def main(cfg: DictConfig) -> None:
             )
         except FileNotFoundError as e:
             print(e)
-            print("Valid wandb API key not found at path bubbleformer/config/wandb_api_key.txt")
+            print(
+                "Valid wandb API key not found at path bubbleformer/config/wandb_api_key.txt"
+            )
 
     if cfg.checkpoint_path:
         trainer.fit(
             train_module,
             train_dataloaders=train_dataloader,
             val_dataloaders=val_dataloader,
-            ckpt_path=cfg.checkpoint_path
+            ckpt_path=cfg.checkpoint_path,
         )
     else:
         trainer.fit(
             train_module,
             train_dataloaders=train_dataloader,
-            val_dataloaders=val_dataloader
+            val_dataloaders=val_dataloader,
         )
 
     if wandb_run:

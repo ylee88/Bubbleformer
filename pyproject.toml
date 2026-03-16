@@ -27,6 +27,10 @@ dependencies = [
     "lion-pytorch"
 ]
 
+[tool.setuptools.packages.find]
+include = ["bubbleformer*"]
+namespaces = false
+
 [tool.uv.sources]
 torch = [
   # For developing on macos, need cpu torch
